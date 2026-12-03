@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import colorsys
+import math
+import os
 from enum import Enum
 
 from PyQt5.QtCore import QMetaObject, QObject, Qt, QUuid, pyqtSignal
@@ -406,12 +408,39 @@ def get_region_inpaint_mask(region_layer: Layer, max_extent: Extent, min_size=0)
     return mask_image.to_mask(bounds)
 
 
+def get_layout_squirrel_inpaint_mask(root: RootRegion, max_extent: Extent):
+    layer_regions = ((l, root.find_linked(l, RegionLink.direct)) for l in root.layers.all)
+    layer_regions = [
+        (l, r)
+        for l, r in layer_regions
+        if r is not None and _uses_full_strength_mask(l, r) and l.compute_bounds().area > 0
+    ]
+    if len(layer_regions) == 0:
+        return None
+
+    region_bounds = layer_regions[0][0].compute_bounds()
+    for layer, _region in layer_regions[1:]:
+        region_bounds = Bounds.union(region_bounds, layer.compute_bounds())
+
+    padding = int((settings.selection_padding / 100) * region_bounds.extent.average_side)
+    bounds = Bounds.clamp(Bounds.pad(region_bounds, padding), max_extent)
+    mask_image = None
+    for layer, _region in layer_regions:
+        layer_mask = layer.get_mask(bounds)
+        mask_image = layer_mask if mask_image is None else Image.mask_add(mask_image, layer_mask)
+
+    if mask_image is None or mask_image.average() == 0:
+        return None
+    return mask_image.to_mask(bounds)
+
+
 def process_regions(
     root: RootRegion,
     bounds: Bounds,
     parent_layer: Layer | None = None,
     min_coverage=0.02,
     time: int | None = None,
+    merge_root_prompt_into_regions=True,
 ):
     parent_region = None
     if parent_layer and not parent_layer.is_root:
@@ -457,10 +486,15 @@ def process_regions(
         mask = layer.get_mask(bounds)
 
         weighted_prompt = _weighted_region_prompt(region.positive, region.conditioning_strength)
+        region_prompt = (
+            workflow.merge_prompt(weighted_prompt, root.positive)
+            if merge_root_prompt_into_regions
+            else weighted_prompt
+        )
         region_result = RegionInput(
             mask,
             layer_bounds,
-            workflow.merge_prompt(weighted_prompt, root.positive),
+            region_prompt,
             conditioning_feather=region.conditioning_feather,
             color_hint_strength=region.color_hint_strength,
             control=region.control.to_api(bounds, time),
@@ -552,12 +586,13 @@ def get_layout_squirrel_color_hint(
         )
 
     if used_hint:
-        try:
-            hint.save(util.user_data_dir / "layout_squirrel_color_hint.png")
-        except Exception as e:
-            util.client_logger.warning(
-                f"Could not save Layout Squirrel color hint debug image: {e}"
-            )
+        if os.environ.get("LAYOUT_SQUIRREL_DEBUG") == "1":
+            try:
+                hint.save(util.user_data_dir / "layout_squirrel_color_hint.png")
+            except Exception as e:
+                util.client_logger.warning(
+                    f"Could not save Layout Squirrel color hint debug image: {e}"
+                )
         return hint
     return None
 
@@ -589,12 +624,13 @@ def get_layout_squirrel_latent_hint(
         )
 
     if used_hint:
-        try:
-            hint.save(util.user_data_dir / "layout_squirrel_latent_hint.png")
-        except Exception as e:
-            util.client_logger.warning(
-                f"Could not save Layout Squirrel latent hint debug image: {e}"
-            )
+        if os.environ.get("LAYOUT_SQUIRREL_DEBUG") == "1":
+            try:
+                hint.save(util.user_data_dir / "layout_squirrel_latent_hint.png")
+            except Exception as e:
+                util.client_logger.warning(
+                    f"Could not save Layout Squirrel latent hint debug image: {e}"
+                )
         return hint
     return None
 
@@ -687,12 +723,7 @@ def _draw_latent_color_hint_map(
     latent_y1 = (rel.y + layer_bounds.height + 7) // 8
     for ly in range(latent_y0, latent_y1):
         for lx in range(latent_x0, latent_x1):
-            sample_x = min(max(lx * 8 + 4 - rel.x, 0), layer_bounds.width - 1)
-            sample_y = min(max(ly * 8 + 4 - rel.y, 0), layer_bounds.height - 1)
-            pixel = pixels.pixel(sample_x, sample_y)
-            if not isinstance(pixel, tuple):
-                continue
-            alpha = pixel[3]
+            alpha = _average_alpha_in_latent_cell(pixels, rel, lx, ly)
             if alpha <= 0:
                 continue
             cells.append((lx, ly, alpha))
@@ -700,6 +731,7 @@ def _draw_latent_color_hint_map(
     if not cells:
         return False
 
+    falloff = _latent_cell_edge_falloff(cells)
     layer_key = _text_hash(layer.name)
     cells.sort(key=lambda cell: _unit_noise(seed, layer_key, cell[0], cell[1], 0))
     assignments = _palette_assignments(len(cells), len(palette))
@@ -707,12 +739,61 @@ def _draw_latent_color_hint_map(
     for cell, palette_index in zip(cells, assignments):
         lx, ly, alpha = cell
         color = palette[palette_index]
-        a = _byte(round(alpha * color_strength))
+        a = _byte(round(alpha * color_strength * falloff.get((lx, ly), 0.0)))
+        if a <= 0:
+            continue
         for y in range(ly * 8, min((ly + 1) * 8, hint.height)):
             for x in range(lx * 8, min((lx + 1) * 8, hint.width)):
                 hint.set_pixel(x, y, (color[0], color[1], color[2], a))
                 used = True
     return used
+
+
+def _average_alpha_in_latent_cell(pixels: Image, rel: Bounds, lx: int, ly: int):
+    x0 = max(lx * 8 - rel.x, 0)
+    y0 = max(ly * 8 - rel.y, 0)
+    x1 = min((lx + 1) * 8 - rel.x, pixels.width)
+    y1 = min((ly + 1) * 8 - rel.y, pixels.height)
+    if x0 >= x1 or y0 >= y1:
+        return 0
+
+    total = 0
+    count = 0
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            pixel = pixels.pixel(x, y)
+            if isinstance(pixel, tuple):
+                total += pixel[3]
+                count += 1
+    return round(total / count) if count > 0 else 0
+
+
+def _latent_cell_edge_falloff(cells: list[tuple[int, int, int]]):
+    inside = {(lx, ly) for lx, ly, _alpha in cells}
+    boundary = []
+    for lx, ly in inside:
+        if any(
+            (lx + dx, ly + dy) not in inside
+            for dy in (-1, 0, 1)
+            for dx in (-1, 0, 1)
+            if dx != 0 or dy != 0
+        ):
+            boundary.append((lx, ly))
+
+    if not boundary:
+        return {cell: 1.0 for cell in inside}
+
+    distances = {}
+    max_distance = 0.0
+    for cell in inside:
+        lx, ly = cell
+        distance = min(math.hypot(lx - bx, ly - by) for bx, by in boundary)
+        distances[cell] = distance
+        max_distance = max(max_distance, distance)
+
+    if max_distance <= 0:
+        return {cell: 1.0 for cell in inside}
+    return {cell: distance / max_distance for cell, distance in distances.items()}
 
 
 def _palette_assignments(cell_count: int, color_count: int):

@@ -1,3 +1,4 @@
+# Modified for Layout Squirrel (2026-12-03). See THIRD_PARTY_NOTICES.md.
 from comfy_api.latest import ComfyExtension, io
 from . import api as api, nodes, tile, region, nsfw, translation, krita
 
@@ -12,6 +13,7 @@ class ExternalToolingNodes(ComfyExtension):
             nodes.SendImageWebSocket,
             nodes.ApplyMaskToImage,
             nodes.LayoutSquirrelLatentColorHint,
+            nodes.LayoutSquirrelColorGuidance,
             nodes.LayoutSquirrelColorNoise,
             nodes.LayoutSquirrelColorNoisePreview,
             nodes.ReferenceImage,

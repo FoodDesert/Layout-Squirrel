@@ -8,6 +8,7 @@ from PyQt5.QtCore import QMetaObject, QObject, Qt, QTimer
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (
     QColorDialog,
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFrame,
@@ -92,15 +93,28 @@ class LayoutRegionWidget(QFrame):
         self.color_hint_mode = QComboBox(self)
         self.color_hint_mode.addItem(_("Pixel"), "pixel")
         self.color_hint_mode.addItem(_("Latent"), "latent")
+        self.color_hint_mode.addItem(_("Guidance"), "guidance")
         mode_index = self.color_hint_mode.findData(settings.llm_layout_color_hint_mode)
         self.color_hint_mode.setCurrentIndex(max(0, mode_index))
         self.color_hint_mode.setToolTip(
             _(
                 "Color hint strategy. Pixel uses the current img2img colored-noise image. "
-                "Latent injects seeded palette color directions into the initial latent noise."
+                "Latent injects seeded palette color directions into the initial latent noise. "
+                "Guidance nudges color toward the palette during each denoising step."
             )
         )
         self.color_hint_mode.currentIndexChanged.connect(self._save_defaults)
+
+        self.inpaint_regions = QCheckBox(_("Use visible layers as background"), self)
+        self.inpaint_regions.setChecked(settings.llm_layout_inpaint_regions)
+        self.inpaint_regions.setToolTip(
+            _(
+                "When enabled, Generate uses the visible non-control layers as the background, "
+                "paints only inside the Layout Squirrel shapes, and keeps everything outside "
+                "those shapes unchanged. Turn off for a new full-image regional generation."
+            )
+        )
+        self.inpaint_regions.toggled.connect(self._save_defaults)
 
         self.generate_button = QPushButton(_("Generate Layout"), self)
         self.generate_button.clicked.connect(self.generate_layout)
@@ -146,6 +160,7 @@ class LayoutRegionWidget(QFrame):
         controls.addWidget(self.model_select, 1, 0)
         controls.addWidget(self.color_hint_mode, 1, 1)
         controls.addWidget(self.generate_button, 1, 2)
+        controls.addWidget(self.inpaint_regions, 2, 0, 1, 3)
 
         self.body = QFrame(self)
         body_layout = QVBoxLayout()
@@ -184,13 +199,12 @@ class LayoutRegionWidget(QFrame):
         settings.llm_layout_tags = self.tags.text()
         settings.llm_layout_model = self.model_select.currentText()
         settings.llm_layout_color_hint_mode = self.color_hint_mode.currentData()
+        settings.llm_layout_inpaint_regions = self.inpaint_regions.isChecked()
         settings.save()
 
     def _apply_base_prompt_default(self):
         prompt = self._model.regions.positive.strip()
         if prompt == "":
-            self._model.regions.positive = settings.llm_layout_base_prompt
-        elif prompt == "duo, white background, chibi":
             self._model.regions.positive = settings.llm_layout_base_prompt
 
     def _set_panel_expanded(self, expanded: bool):
@@ -245,6 +259,9 @@ class LayoutRegionWidget(QFrame):
         if connection.state is not ConnectionState.connected:
             raise LayoutError("Connect to a local ComfyUI server before generating a layout.")
 
+        if "OpenAIChatNode" not in connection.client.node_inputs:
+            raise LayoutError("The connected ComfyUI server does not expose OpenAIChatNode.")
+
         workflow = _openai_layout_workflow(prompt, self.model_select.currentText())
         work = WorkflowInput(
             WorkflowKind.custom,
@@ -293,6 +310,7 @@ class LayoutRegionWidget(QFrame):
             prompt_region.color_hint_strength = settings.llm_layout_color_hint_strength
             prompt_region.hint_colors = list(region.hint_colors)
             prompt_region.full_strength_mask = True
+        group.move_to_top()
         if target_layer is not None:
             _restore_active_layer(layers, target_layer)
 

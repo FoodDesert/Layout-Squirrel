@@ -1,0 +1,7 @@
+# Third-party notices
+
+- **Krita AI Diffusion** by Acly and contributors. This modified distribution branches from [commit 4ec500c](https://github.com/Acly/krita-ai-diffusion/commit/4ec500c0526b80f416951f4d4acfbfeb8e1bc240). The baseline source reports 1.50.0. The fork uses the 1.51.0 version string internally. See the GNU GPL version 3 text in LICENSE and ai_diffusion/LICENSE. Layout Squirrel changes began at commit 1223f84 and are documented in the README and Git history.
+- **ComfyUI External Tooling Nodes** by Acly and contributors. The resource manifest references upstream [a1e5190](https://github.com/Acly/comfyui-tooling-nodes/tree/a1e51904dec9a73b92865b512aa417f10938d608). The bundled copy includes Layout Squirrel modifications in its node definitions and registration. See custom_nodes/comfyui-tooling-nodes/LICENSE for the GNU GPL version 3 text.
+- **websockets 14.2**, copyright Aymeric Augustin and contributors, is redistributed under its BSD license in ai_diffusion/websockets/LICENSE. The plugin ZIP includes the runtime and license.
+- **Tag autocomplete data** in this source tree came from the upstream plugin's Danbooru and e621 imports. See ai_diffusion/tags/README.md for provenance. The release ZIP omits the CSV files. The code license makes no claim over those datasets.
+- ComfyUI, the other ComfyUI nodes, and model checkpoints are installed separately under their own terms. Partner API usage is governed by its provider.

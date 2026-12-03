@@ -897,6 +897,24 @@ def ensure_minimum_extent(w: ComfyWorkflow, image: Output, extent: Extent, min_e
     return image
 
 
+def apply_layout_squirrel_color_hint(
+    w: ComfyWorkflow,
+    model: Output,
+    latent: Output,
+    extent: Extent,
+    latent_hint: Image | None,
+    mode: str = "latent",
+):
+    if latent_hint is None:
+        return model, latent
+    hint_image, hint_mask = w.load_image_and_mask(Image.scale(latent_hint, extent))
+    if mode == "guidance":
+        model = w.layout_squirrel_color_guidance(model, hint_image, hint_mask, 1.0)
+    else:
+        latent = w.layout_squirrel_latent_color_hint(latent, hint_image, hint_mask, 1.0)
+    return model, latent
+
+
 class MiscParams(NamedTuple):
     batch_count: int
     layer_count: int
@@ -913,6 +931,7 @@ def generate(
     misc: MiscParams,
     models: ModelDict,
     latent_hint: Image | None = None,
+    latent_hint_mode: str = "latent",
 ):
     model, clip, vae = load_checkpoint_with_lora(w, checkpoint, models.all)
     model = apply_ip_adapter(w, model, cond.control, models)
@@ -920,9 +939,9 @@ def generate(
     model, regions = apply_attention_mask(w, model, cond, clip, extent.initial)
     model = apply_regional_ip_adapter(w, model, cond.regions, extent.initial, models)
     latent = w.empty_latent_image(extent.initial, models.arch, misc.batch_count)
-    if latent_hint is not None:
-        hint_image, hint_mask = w.load_image_and_mask(Image.scale(latent_hint, extent.initial))
-        latent = w.layout_squirrel_latent_color_hint(latent, hint_image, hint_mask, 1.0)
+    model, latent = apply_layout_squirrel_color_hint(
+        w, model, latent, extent.initial, latent_hint, latent_hint_mode
+    )
     prompt = encode_prompt(w, cond, clip, regions)
     model, prompt = apply_control(w, model, prompt, cond.all_control, extent.initial, vae, models)
     prompt = apply_reference_conditioning(
@@ -1053,6 +1072,8 @@ def inpaint(
     crop_upscale_extent: Extent,
     misc: MiscParams,
     models: ModelDict,
+    latent_hint: Image | None = None,
+    latent_hint_mode: str = "latent",
 ):
     target_bounds = params.target_bounds
     extent = ScaledExtent.from_input(images.extent)  # for initial generation with large context
@@ -1122,6 +1143,9 @@ def inpaint(
         latent = vae_encode(w, vae, in_image, checkpoint.tiled_vae)
         latent = w.set_latent_noise_mask(latent, inpaint_mask)
         inpaint_model = model
+    inpaint_model, latent = apply_layout_squirrel_color_hint(
+        w, inpaint_model, latent, extent.initial, latent_hint, latent_hint_mode
+    )
 
     prompt = apply_reference_conditioning(
         w, prompt, in_image, latent, cond_base, vae, models.arch, checkpoint.tiled_vae
@@ -1203,6 +1227,7 @@ def refine(
     misc: MiscParams,
     models: ModelDict,
     latent_hint: Image | None = None,
+    latent_hint_mode: str = "latent",
 ):
     model, clip, vae = load_checkpoint_with_lora(w, checkpoint, models.all)
     model = apply_ip_adapter(w, model, cond.control, models)
@@ -1211,9 +1236,9 @@ def refine(
     in_image = w.load_image(image)
     in_image = scale_to_initial(extent, w, in_image, models)
     latent = vae_encode(w, vae, in_image, checkpoint.tiled_vae)
-    if latent_hint is not None:
-        hint_image, hint_mask = w.load_image_and_mask(Image.scale(latent_hint, extent.initial))
-        latent = w.layout_squirrel_latent_color_hint(latent, hint_image, hint_mask, 1.0)
+    model, latent = apply_layout_squirrel_color_hint(
+        w, model, latent, extent.initial, latent_hint, latent_hint_mode
+    )
     latent_batch = w.batch_latent(latent, misc.batch_count)
     latent_batch = setup_latent_layers(w, latent_batch, extent.desired, misc.layer_count)
     prompt = encode_prompt(w, cond, clip, regions, in_image)
@@ -1275,6 +1300,9 @@ def refine_region(
         latent = w.set_latent_noise_mask(latent, initial_mask)
         inpaint_model = model
 
+    inpaint_model, latent = apply_layout_squirrel_color_hint(
+        w, inpaint_model, latent, extent.initial, images.latent_hint_image, images.latent_hint_mode
+    )
     latent = w.batch_latent(latent, misc.batch_count)
     sampler_params = _sampler_params(sampling, extent.initial)
     out_latent = w.sampler_custom_advanced(
@@ -1846,6 +1874,7 @@ def create(i: WorkflowInput, models: ClientModels, comfy_mode=ComfyRunMode.serve
             misc,
             models.for_arch(ensure(i.models).version),
             ensure(i.images).latent_hint_image,
+            ensure(i.images).latent_hint_mode,
         )
     elif i.kind is WorkflowKind.inpaint:
         return inpaint(
@@ -1858,6 +1887,8 @@ def create(i: WorkflowInput, models: ClientModels, comfy_mode=ComfyRunMode.serve
             ensure(i.crop_upscale_extent),
             misc,
             models.for_arch(ensure(i.models).version),
+            ensure(i.images).latent_hint_image,
+            ensure(i.images).latent_hint_mode,
         )
     elif i.kind is WorkflowKind.refine:
         return refine(
@@ -1870,6 +1901,7 @@ def create(i: WorkflowInput, models: ClientModels, comfy_mode=ComfyRunMode.serve
             misc,
             models.for_arch(ensure(i.models).version),
             ensure(i.images).latent_hint_image,
+            ensure(i.images).latent_hint_mode,
         )
     elif i.kind is WorkflowKind.refine_region:
         return refine_region(

@@ -37,6 +37,7 @@ class ImageInput:
     hires_image: Image | None = None
     hires_mask: Image | None = None
     latent_hint_image: Image | None = None
+    latent_hint_mode: str = "latent"
     layer_count: int = 1
 
     @staticmethod
