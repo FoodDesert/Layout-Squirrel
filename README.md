@@ -1,106 +1,37 @@
 # Layout Squirrel
 
-Automatically written prototype instructions. This is experimental code, and there is no guarantee that anything works exactly as described here.
+Layout Squirrel is a Krita plugin prototype for composing scenes with multiple subjects. It turns an optional layout description and a list of region prompts into editable vector shapes, with each prompt linked to its own region.
 
-![Layout Squirrel architecture diagram](docs/architecture.png)
+![Layout Squirrel architecture](docs/architecture.png)
 
-Download the prototype Krita plugin zip:
+## What I built
 
-[layout-squirrel-prototype-20260615.zip](release/layout-squirrel-prototype-20260615.zip)
+- A Comfy Partner LLM workflow that plans positions, shapes, layering, and palettes while preserving the supplied region tags.
+- Editable Krita guides and per-region prompt, weight, feather, and color controls.
+- Experimental color hints and a mode that uses the union of the guide shapes as an inpaint mask, with the visible canvas as the background.
 
-## What It Does
+This extends [Acly's Krita AI Diffusion](https://github.com/Acly/krita-ai-diffusion), which supplies the Krita integration, regional conditioning, and generation backend. The fork point is [4ec500c](https://github.com/Acly/krita-ai-diffusion/commit/4ec500c0526b80f416951f4d4acfbfeb8e1bc240), whose source reports 1.50.0. This prototype retains an internal 1.51.0 version string for compatibility with its resource manifest. See [third-party notices](THIRD_PARTY_NOTICES.md) for source and license details.
 
-- Layout Squirrel helps with prompts where position and traits need to stay attached to the right subject.
-- Example problem: `pink squirrel on the left, blue deer on the right` often loses track of which subject should be pink, blue, left, or right.
-- The user writes a natural-language layout note, such as `a brown rabbit and a blue deer sitting under a tree`.
-- The user writes region tags, such as `"rabbit, brown fur", "deer, blue fur", tree`.
-- An LLM turns those region tags into editable Krita vector regions.
-- Krita AI Diffusion then uses those regions for regional prompting, so each region can carry its own prompt text.
-- The user can move, resize, and recolor the generated shapes before generating the image.
-- The current prototype still requires separate layout text and region tags. A more complete version should eventually derive region tags automatically from a natural-language prompt, possibly with a Prompt Squirrel-like tag translation step.
+## Install the review build
 
-## Requirements
+Use the artifact from the pull request's **Verify and package Layout Squirrel** workflow, or run **python scripts/build_release.py** from a Git checkout to build **dist/layout-squirrel-review.zip**. Unzip the outer archive first.
 
-- Krita.
-- Krita AI Diffusion / ComfyUI backend.
-- ComfyUI Partner/API access for the LLM layout call.
-- A compatible Stable Diffusion checkpoint and installed Krita AI Diffusion workload.
-- An RGB/Alpha Krita document. Krita AI Diffusion rejects CMYKA documents.
+1. Use Krita 5.x with Python plugins enabled. Import **layout-squirrel-krita.zip** via **Tools > Scripts > Import Python Plugin From File**, then enable **AI Image Diffusion** and restart Krita. The prototype shares the upstream plugin ID. Use a separate Krita profile or back up your existing plugin and settings before replacing it.
+2. Use a separate ComfyUI installation with the dependencies required by Krita AI Diffusion and an SDXL workload. The resource manifest records ComfyUI revision **025e679**; the review build has not been end-to-end verified on that revision. Stop ComfyUI, back up its existing **comfyui-tooling-nodes** folder outside **custom_nodes**, and install the bundled replacement at **ComfyUI/custom_nodes/comfyui-tooling-nodes**. Install its requirements using ComfyUI's Python environment. Restart ComfyUI and reconnect from the Krita plugin. A duplicate tooling package or an upstream update can make the Layout Squirrel nodes unavailable.
+3. Verify ComfyUI exposes **OpenAIChatNode**, **ETN_LayoutSquirrelLatentColorHint**, and **ETN_LayoutSquirrelColorGuidance**. Sign in to ComfyUI Partner/API access for the layout planner. The layout description and region tags are sent to the selected Partner model. Use an RGB/Alpha document and a compatible SDXL checkpoint for the color experiments.
 
-## Basic Use
+## Try a two-region layout
 
-1. Start the ComfyUI backend and open Krita.
-2. Create or open an RGB/Alpha document.
-3. Open the AI Image Generation docker.
-4. Enter the global/background prompt in the normal prompt field.
-5. In the Layout Squirrel section, enter an optional layout description.
-6. Enter region tags as comma-separated groups.
-7. Use quotes around a region if its tag group contains commas, for example:
+Enter a global prompt such as **forest clearing**, a layout description such as **fox on the left, deer on the right**, and region tags such as **"fox, orange fur", "deer, blue fur"**. Click **Generate Layout**. Move or resize the resulting guides, then use **Generate** in the main docker.
 
-   ```text
-   "fox, pink fur, flying", "gorilla, blue fur, sitting"
-   ```
+With **Use visible layers as background** enabled, the guides can define the edit area when there is no explicit selection and the active layer permits guide-based inpainting. Start with an applied paint layer and compare the generated patch with the original outside the shapes. Turn the option off for fresh full-canvas generation.
 
-8. Click `Generate Layout`.
-9. Move or resize the generated vector regions in Krita if needed.
-10. Use `Region controls` to adjust individual region prompts, weights, feathering, and color hints.
-11. Click the normal Krita AI Diffusion `Generate` button.
+**Latent** biases the initial latent. **Guidance** applies a masked color bias during sampling. **Pixel** uses a color guide as an img2img input for fresh generation. These are experimental SDXL color methods. Overlapping shapes, small masks, model priors, or low denoise can cause placement errors, unwanted colors, or visible seams. Prompts and visible guide colors are controls, with no guarantee that the output follows them exactly.
 
-## Region Controls
+## Verification status
 
-- `Region`: the prompt text attached to that generated shape.
-- `Weight`: per-region prompt weight. It defaults to `1.50x`. Higher values are applied by wrapping the region prompt with weighted prompt syntax before it is sent through the normal text-conditioning path.
-- `Feather`: softens the regional text-conditioning mask boundary. It defaults to `100%`.
-- `Color`: per-region latent color-hint strength. It defaults to `0.50`.
-- Palette swatches: one to three color hints used for the region. The first swatch is also used as the visible shape color.
-- `Color Mode`: `Latent` is the current default and most relevant prototype path.
+Run `python -m unittest discover -s tests -v` for layout parsing, workflow source checks, and release archive validation. All 16 checks passed locally, including two optional CPU tests against ComfyUI 0.21.1 at revision `26515ac`. Those tests loaded the bundled nodes through ComfyUI's API, exercised mask isolation with synthetic tensors, and checked that Guidance retains an existing model wrapper. To rerun them, set `LAYOUT_SQUIRREL_COMFYUI` to a ComfyUI checkout and run the suite with that checkout's Python environment. The [mask pipeline notes](docs/layout_squirrel_mask_pipeline.md) describe the inpainting path. The older checkout's standalone LAB guidance prototype uses a different custom node and coefficients. This release uses the later tooling-node guidance implementation. The disabled crop-and-stitch experiment is outside this build.
 
-## How Generation Works
+For the portfolio demo, use **Latent** mode and start with fresh generation. **Guidance** is unfinished: the sampler wrapper currently treats an already-denoised output as epsilon, so color direction and strength are unreliable. Full-canvas region inpainting also needs verification of two-pass sizing for small or off-center regions and of how existing previews are applied. The CPU checks confirm node wiring and mask isolation with synthetic inputs. Visual quality, signed guidance magnitudes, and interactive layer behavior remain future work.
 
-- Region shapes are converted into masks.
-- Each region prompt is applied through Krita AI Diffusion's regional conditioning path.
-- The global/background prompt still applies to the full image.
-- Layout Squirrel also generates a hidden color hint image from the region palettes.
-- In `Latent` color mode, that color hint is projected into the latent image before sampling.
-- Normal Comfy sampler noise is not replaced.
-- At `Strength = 100%`, generation starts from an empty latent plus Layout Squirrel's color hint.
-- At `Strength < 100%`, refine/img2img starts from the current canvas encoded into latent space, then applies the Layout Squirrel color hint before denoising.
-
-Think of the color hint as a weak initial bias, not as paint. The visible vector region colors are not directly rendered into the final image.
-
-## Refining An Existing Result
-
-Displaying a generated image preview is not enough for refine/img2img.
-
-To refine a generated result:
-
-1. Click `Apply` on the generated result thumbnail.
-2. Confirm the result appears as a normal layer in Krita's Layers panel.
-3. Make that image layer visible with the eye icon.
-4. Hide other normal image layers if you do not want them composited into the refine input.
-5. Keep the Layout Squirrel region group available so the masks can still be read.
-6. Set `Strength` below `100%`.
-7. Press `Generate`.
-
-Krita AI Diffusion captures the current document image by compositing visible normal image layers. It excludes internal AI preview layers, Layout Squirrel region layers, and control layers that are not part of the image.
-
-## Debug Files
-
-The prototype may write debug files in the Krita AI Diffusion user data directory:
-
-- `layout_squirrel_debug.json`
-- `layout_squirrel_latent_hint.png`
-- `layout_squirrel_generation_attempts.jsonl`
-
-These are meant for checking what the plugin sent to the backend and what hidden color-hint image was generated.
-
-## Known Prototype Limits
-
-- This is not a polished public release.
-- The code is a patched/forked Krita AI Diffusion prototype, so upstream Krita AI Diffusion updates may break it.
-- The LLM is only used for layout planning in this prototype.
-- The layout description is not currently sent directly to Stable Diffusion.
-- The region tags are the actual region prompts.
-- Color hints are experimental and may behave unpredictably.
-- Regional prompting is inherently fiddly; small regions, weak prompts, and model priors can still produce bad placement or wrong objects.
-- The custom sampler-noise experiment was backed out because it made the output resemble colored noise instead of a generated image.
+Live Krita installation, Partner authentication and layout calls, checkpoint generation, and the visual inpaint boundary require interactive verification. Enable local diagnostics only when needed by setting **LAYOUT_SQUIRREL_DEBUG=1** before launching Krita or ComfyUI. Diagnostic files can include prompts and canvas images.

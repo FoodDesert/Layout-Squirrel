@@ -1,6 +1,8 @@
+# Modified for Layout Squirrel (2026-12-03). See THIRD_PARTY_NOTICES.md.
 from __future__ import annotations
 from copy import copy
 from dataclasses import dataclass
+import os
 import time
 from pathlib import Path
 from typing import NamedTuple
@@ -381,6 +383,103 @@ class LayoutSquirrelLatentColorHint(io.ComfyNode):
         return (result,)
 
 
+def _layout_squirrel_color_delta(
+    reference: torch.Tensor,
+    image: torch.Tensor,
+    mask: torch.Tensor,
+):
+    batch, _channels, height, width = reference.shape
+    dtype = reference.dtype
+    device = reference.device
+
+    rgb = to_bchw(image).to(device=device, dtype=dtype)
+    if rgb.shape[0] == 1 and batch > 1:
+        rgb = rgb.repeat(batch, 1, 1, 1)
+    elif rgb.shape[0] != batch:
+        rgb = rgb[:1].repeat(batch, 1, 1, 1)
+    rgb = F.interpolate(rgb, size=(height, width), mode="area")
+
+    alpha = mask.to(device=device, dtype=dtype)
+    if alpha.ndim == 2:
+        alpha = alpha.unsqueeze(0)
+    if alpha.ndim == 3:
+        alpha = alpha.unsqueeze(1)
+    if alpha.shape[0] == 1 and batch > 1:
+        alpha = alpha.repeat(batch, 1, 1, 1)
+    elif alpha.shape[0] != batch:
+        alpha = alpha[:1].repeat(batch, 1, 1, 1)
+    alpha = F.interpolate(alpha, size=(height, width), mode="area").clamp(0, 1)
+
+    # SDXL VAE latent color slopes estimated from flat color patches. This is deliberately
+    # mask-gated so it nudges color without replacing structure.
+    color_to_latent = reference.new_tensor(
+        [
+            [-1.91268, -26.00622, 6.73422, -15.22388],
+            [12.78446, 10.06698, 20.21957, 3.96531],
+            [18.11768, 12.69493, -22.71445, 2.37386],
+        ]
+    )
+    centered = rgb - reference.new_tensor(0.5019608)
+    delta = torch.einsum("bchw,ck->bkhw", centered, color_to_latent)
+    if delta.shape[1] != reference.shape[1]:
+        adjusted = torch.zeros_like(reference)
+        channels = min(delta.shape[1], adjusted.shape[1])
+        adjusted[:, :channels] = delta[:, :channels]
+        delta = adjusted
+    return delta, alpha
+
+
+class LayoutSquirrelColorGuidance(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="ETN_LayoutSquirrelColorGuidance",
+            display_name="Layout Squirrel Color Guidance",
+            category="external_tooling/latent",
+            inputs=[
+                io.Model.Input("model"),
+                io.Image.Input("image"),
+                io.Mask.Input("mask"),
+                io.Float.Input("strength", default=0.05, min=0.0, max=1.0, step=0.001),
+            ],
+            outputs=[io.Model.Output("model", "model")],
+        )
+
+    @classmethod
+    def execute(cls, model, image: torch.Tensor, mask: torch.Tensor, strength: float):
+        if strength <= 0:
+            return (model,)
+
+        prev_wrapper = model.model_options.get("model_function_wrapper")
+        model_sampling = model.model.model_sampling
+        sigma_max = model_sampling.sigma_max
+
+        def wrapper(apply_model, args):
+            if prev_wrapper is not None:
+                model_out = prev_wrapper(apply_model, args)
+            else:
+                model_out = apply_model(args["input"], args["timestep"], **args["c"])
+
+            x = args["input"]
+            sigma = args["timestep"]
+            dtype = model_out.dtype
+            x_in = model_sampling.calculate_input(sigma, x)
+            x0 = model_sampling.calculate_denoised(sigma, model_out, x_in)
+
+            delta, alpha = _layout_squirrel_color_delta(x0.float(), image, mask)
+            sig_mean = sigma.float().mean()
+            schedule = (sig_mean / torch.as_tensor(sigma_max, device=x.device, dtype=torch.float32)).clamp(0.0, 1.0)
+            delta = delta * alpha * strength * schedule
+
+            sigma_b = sigma[:, None, None, None].float().clamp(min=1e-8)
+            new_model_out = model_out.float() - delta.float() / sigma_b
+            return new_model_out.to(dtype)
+
+        patched = model.clone()
+        patched.set_model_unet_function_wrapper(wrapper)
+        return (patched,)
+
+
 class _LayoutSquirrelColorNoise:
     def __init__(self, seed: int, image: torch.Tensor, mask: torch.Tensor, strength: float):
         self.seed = seed
@@ -494,6 +593,8 @@ class LayoutSquirrelColorNoisePreview(io.ComfyNode):
 
 
 def _save_layout_squirrel_latent_debug(latent: torch.Tensor):
+    if os.environ.get("LAYOUT_SQUIRREL_DEBUG") != "1":
+        return
     try:
         sample = latent[0].detach().float().cpu()
         if sample.shape[0] < 3:

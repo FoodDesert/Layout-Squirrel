@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import time
 import uuid
 import weakref
@@ -16,7 +17,7 @@ from tempfile import TemporaryDirectory
 from typing import Any, NamedTuple
 
 from PyQt5.QtCore import QMetaObject, QObject, Qt, QUuid, pyqtSignal
-from PyQt5.QtGui import QBrush, QColor, QPainter
+from PyQt5.QtGui import QBrush, QColor, QImage, QPainter
 
 from .. import eventloop, util
 from ..backend import resolution, workflow
@@ -78,6 +79,7 @@ from .region import (
     RegionLink,
     RootRegion,
     get_layout_squirrel_color_hint,
+    get_layout_squirrel_inpaint_mask,
     get_layout_squirrel_latent_hint,
     get_region_inpaint_mask,
     process_regions,
@@ -271,7 +273,9 @@ class DocumentModel(QObject, ObservableProperties):
         eventloop.run(_report_errors(self, jobs))
 
     def _prepare_workflow(self, dryrun=False):
-        arch = self.arch
+        client = self._connection.client
+        active_style = self._ensure_supported_active_style(client)
+        arch = resolve_arch(active_style, client)
         workflow_kind = WorkflowKind.generate
         strength = self.strength
         ui_strength = strength
@@ -279,7 +283,6 @@ class DocumentModel(QObject, ObservableProperties):
             strength = 1.0
         if strength < 1.0 or self.is_editing:
             workflow_kind = WorkflowKind.refine
-        client = self._connection.client
         image = None
         inpaint_mode: InpaintMode | None = None
         inpaint = None
@@ -287,6 +290,7 @@ class DocumentModel(QObject, ObservableProperties):
         regions = self.active_regions
         region_layer = None
         ignored_layout_region_layer = False
+        layout_inpaint_regions = False
 
         smod = get_selection_modifiers(arch, self.inpaint.mode, strength)
         mask, selection_bounds = self._doc.create_mask_from_selection(smod)
@@ -300,6 +304,13 @@ class DocumentModel(QObject, ObservableProperties):
                 mask = get_region_inpaint_mask(region_layer, extent)
                 bounds = mask.bounds
                 inpaint_mode = InpaintMode.add_object
+            elif settings.llm_layout_inpaint_regions:
+                mask = get_layout_squirrel_inpaint_mask(regions, extent)
+                if mask is not None:
+                    # Conditioning and color hints must use the same full-canvas
+                    # coordinates as the inpaint input and compositing mask.
+                    inpaint_mode = InpaintMode.add_object
+                    layout_inpaint_regions = True
         else:  # Selection inpaint or refine
             bounds = compute_bounds(extent, mask.bounds if mask else None, workflow_kind)
             bounds = self.inpaint.get_context(self, mask) or bounds
@@ -310,12 +321,15 @@ class DocumentModel(QObject, ObservableProperties):
         if not dryrun:
             min_region_coverage = 0.001 if _has_layout_squirrel_regions(regions) else 0.02
             conditioning, job_regions = process_regions(
-                regions, bounds, region_layer, min_coverage=min_region_coverage
+                regions,
+                bounds,
+                region_layer,
+                min_coverage=min_region_coverage,
             )
             conditioning.language = self.prompt_translation_language
             color_hint = None
             latent_hint = None
-            if settings.llm_layout_color_hint_mode == "latent":
+            if settings.llm_layout_color_hint_mode in ("latent", "guidance"):
                 latent_hint = get_layout_squirrel_latent_hint(regions, bounds, region_layer, seed)
             else:
                 color_hint = get_layout_squirrel_color_hint(regions, bounds, region_layer, seed)
@@ -331,11 +345,16 @@ class DocumentModel(QObject, ObservableProperties):
         original_conditioning = conditioning
         inpaint_instruction = inpaint_mode if strength == 1.0 else None
         conditioning, loras, prompt_meta = workflow.prepare_prompts(
-            conditioning, self.style, seed, arch, inpaint_instruction, ref_layers
+            conditioning, active_style, seed, arch, inpaint_instruction, ref_layers
         )
 
+        image_bounds = Bounds(0, 0, *extent) if layout_inpaint_regions else bounds
         if mask is not None or workflow_kind is WorkflowKind.refine:
-            image = self._get_current_image(bounds) if not dryrun else DummyImage(bounds.extent)
+            image = (
+                self._get_current_image(image_bounds, include_preview=layout_inpaint_regions)
+                if not dryrun
+                else DummyImage(image_bounds.extent)
+            )
 
         if color_hint is not None and mask is None and workflow_kind is WorkflowKind.generate:
             workflow_kind = WorkflowKind.refine
@@ -348,7 +367,8 @@ class DocumentModel(QObject, ObservableProperties):
             elif workflow_kind is WorkflowKind.refine:
                 workflow_kind = WorkflowKind.refine_region
 
-            bounds, mask.bounds = compute_relative_bounds(bounds, mask.bounds)
+            if not layout_inpaint_regions:
+                bounds, mask.bounds = compute_relative_bounds(bounds, mask.bounds)
 
             assert inpaint_mode is not None
             if inpaint_mode is InpaintMode.custom:
@@ -357,13 +377,23 @@ class DocumentModel(QObject, ObservableProperties):
                 inpaint = workflow.detect_inpaint(
                     inpaint_mode, mask.bounds, arch, conditioning, strength
                 )
-            inpaint = calc_selection_pre_process(inpaint, selection_bounds, smod)
+            if layout_inpaint_regions:
+                inpaint.target_bounds = bounds
+            preprocess_bounds = mask.bounds if layout_inpaint_regions else selection_bounds
+            inpaint = calc_selection_pre_process(inpaint, preprocess_bounds, smod)
+            if layout_inpaint_regions:
+                inpaint.fill = FillMode.none
+                # The visible Layout Squirrel shapes are the edit boundary. Normal
+                # inpaint grow/feather can leak changes outside that user-edited shape.
+                inpaint.grow = 0
+                inpaint.feather = 0
+                inpaint.blend = 0
 
         input = workflow.prepare(
             workflow_kind,
             image or extent,
             conditioning,
-            self.active_style,
+            active_style,
             seed,
             client.models,
             FileLibrary.instance(),
@@ -374,12 +404,20 @@ class DocumentModel(QObject, ObservableProperties):
             inpaint=inpaint,
             layer_count=self.layer_count,
         )
-        if latent_hint is not None and input.images is not None and input.kind in (
-            WorkflowKind.generate,
-            WorkflowKind.refine,
-        ):
+        if latent_hint is not None and input.images is not None:
+            mode = settings.llm_layout_color_hint_mode
+            required_node = (
+                "ETN_LayoutSquirrelColorGuidance" if mode == "guidance"
+                else "ETN_LayoutSquirrelLatentColorHint"
+            )
+            if required_node not in client.models.node_inputs:
+                raise ValueError(
+                    f"ComfyUI is missing {required_node}. Install the tooling nodes bundled "
+                    "with Layout Squirrel, then restart ComfyUI."
+                )
             input.images.latent_hint_image = latent_hint
-        if not dryrun:
+            input.images.latent_hint_mode = mode
+        if not dryrun and os.environ.get("LAYOUT_SQUIRREL_DEBUG") == "1":
             _write_layout_squirrel_debug(
                 workflow_kind=workflow_kind,
                 ui_strength=ui_strength,
@@ -389,17 +427,23 @@ class DocumentModel(QObject, ObservableProperties):
                 color_hint=color_hint,
                 latent_hint=latent_hint,
                 mask=mask,
+                image=image,
                 region_layer=region_layer,
                 ignored_layout_region_layer=ignored_layout_region_layer,
+                layout_inpaint_regions=layout_inpaint_regions,
+                inpaint=inpaint,
                 bounds=bounds,
                 conditioning=conditioning,
                 workflow_input=input,
             )
         loras = input.models.loras if input.models else []
         job_name = prompt_meta.get("prompt_eval", prompt_meta["prompt"])
-        job_params = JobParams(bounds, job_name, regions=job_regions)
-        job_params.set_style(self.active_style, ensure(input.models).checkpoint)
+        job_params = JobParams(bounds, job_name, regions=[] if layout_inpaint_regions else job_regions)
+        job_params.set_style(active_style, ensure(input.models).checkpoint)
         job_params.set_control(regions.control)
+        if layout_inpaint_regions:
+            job_params.metadata["layout_squirrel_inpaint_regions"] = True
+            job_params.metadata["layout_squirrel_backend_masked"] = True
         job_params.inpaint_mode = inpaint_mode
         job_params.ref_layers = ref_layers
         job_params.is_layered = arch is Arch.qwen_l
@@ -678,14 +722,14 @@ class DocumentModel(QObject, ObservableProperties):
         else:
             return input
 
-    def _get_current_image(self, bounds: Bounds, exclude_internal=True):
+    def _get_current_image(self, bounds: Bounds, exclude_internal=True, include_preview=False):
         exclude = []
         if exclude_internal:
             exclude = [  # exclude control layers from projection
                 c.layer for c in self.regions.control if not c.mode.is_part_of_image
             ]
             exclude.extend(l for l in self.layers.images if _is_layout_squirrel_layer(l))
-            if self._layer:  # exclude preview layer
+            if self._layer and not include_preview:  # exclude preview layer
                 exclude.append(self._layer)
 
         if not any(l.is_visible and l not in exclude for l in self.layers.images):
@@ -801,10 +845,15 @@ class DocumentModel(QObject, ObservableProperties):
             self.progress = 1
 
             if job.id and job.kind in [JobKind.diffusion, JobKind.animation]:
-                action = settings.generation_finished_action
-                if action is GenerationFinishedAction.preview and self._layer is None:
+                self._write_layout_squirrel_result_debug(job)
+                if job.params.metadata.get("layout_squirrel_inpaint_regions"):
+                    self.apply_generated_result(job.id, 0)
+                elif (
+                    settings.generation_finished_action is GenerationFinishedAction.preview
+                    and self._layer is None
+                ):
                     self.jobs.select(job.id, 0)
-                elif action is GenerationFinishedAction.apply:
+                elif settings.generation_finished_action is GenerationFinishedAction.apply:
                     self.apply_generated_result(job.id, 0)
         else:
             self.jobs.notify_cancelled(job)
@@ -823,7 +872,7 @@ class DocumentModel(QObject, ObservableProperties):
             return  # don't show animation preview on canvas (it's slow and clumsy)
 
         name = f"[{name_prefix}] {trim_text(job.params.name, 77)}"
-        image = job.results[index]
+        image = self._apply_layout_squirrel_inpaint_alpha(job.results[index], job.params)
         bounds = Bounds(*job.params.bounds.offset, *image.extent)
         if self._layer and self._layer.was_removed:
             self._layer = None  # layer was removed by user
@@ -834,6 +883,7 @@ class DocumentModel(QObject, ObservableProperties):
         else:
             self._layer = self.layers.create(name, image, bounds, make_active=False)
             self._layer.is_locked = True
+            self._layer.move_to_top()
 
     def hide_preview(self, delete_layer=False):
         if self._layer is not None:
@@ -854,6 +904,7 @@ class DocumentModel(QObject, ObservableProperties):
         if params.resize_canvas and self.document.extent != image.extent:
             self.document.resize_canvas(*image.extent)
 
+        image = self._apply_layout_squirrel_inpaint_alpha(image, params)
         bounds = Bounds(*params.bounds.offset, *image.extent)
         if len(params.regions) == 0 or region_behavior is ApplyRegionBehavior.none:
             if behavior is ApplyBehavior.replace:
@@ -861,7 +912,9 @@ class DocumentModel(QObject, ObservableProperties):
             else:
                 name = f"{prefix}{trim_text(params.name, 200)} ({params.seed})"
                 pos = self.layers.active if behavior is ApplyBehavior.layer_active else None
-                self.layers.create(name, image, bounds, above=pos)
+                layer = self.layers.create(name, image, bounds, above=pos)
+                if params.metadata.get("layout_squirrel_inpaint_regions"):
+                    layer.move_to_top()
         else:  # apply to regions
             with RestoreActiveLayer(self.layers) as restore:
                 active_id = Region.link_target(self.layers.active).id_string
@@ -937,9 +990,91 @@ class DocumentModel(QObject, ObservableProperties):
             name, region_image, region_bounds, parent=region_layer, above=insert_pos
         )
 
+    def _apply_layout_squirrel_inpaint_alpha(self, image: Image, params: JobParams):
+        if not params.metadata.get("layout_squirrel_inpaint_regions"):
+            return image
+
+        # The Comfy workflow already returns Layout Squirrel inpaint results with the
+        # processed compositing mask applied. Re-applying alpha from the visible guide
+        # shape here clips the result back to the raw oval/rectangle and makes the
+        # guide boundary visible in every color mode.
+        if params.metadata.get("layout_squirrel_backend_masked", False):
+            return image
+
+        mask = get_layout_squirrel_inpaint_mask(self.active_regions, self.document.extent)
+        if mask is None:
+            return image
+
+        relative_mask = Mask(mask.bounds.relative_to(params.bounds), mask.image)
+        mask_image = relative_mask.to_image(image.extent)
+        if os.environ.get("LAYOUT_SQUIRREL_DEBUG") == "1":
+            try:
+                mask_image.save(util.user_data_dir / "layout_squirrel_alpha_mask.png")
+            except Exception as e:
+                log.warning(f"Could not save Layout Squirrel alpha mask debug image: {e}")
+
+        result = Image.copy(image)
+        result.to_krita_format()
+        alpha = mask_image._qimage.copy()
+        alpha.reinterpretAsFormat(QImage.Format.Format_Alpha8)
+        painter = QPainter(result._qimage)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+        painter.drawImage(0, 0, alpha)
+        painter.end()
+        return result
+
+    def _write_layout_squirrel_result_debug(self, job: Job):
+        if os.environ.get("LAYOUT_SQUIRREL_DEBUG") != "1":
+            return
+        if job.kind is not JobKind.diffusion or len(job.results) == 0:
+            return
+
+        try:
+            out_dir = util.user_data_dir / "layout_squirrel_debug_outputs"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            job_id = job.id or "local"
+            name = f"{timestamp}_{job_id}"
+            metadata = {
+                "time": datetime.now(timezone.utc).isoformat(),
+                "job_id": job.id,
+                "job_name": job.params.name,
+                "bounds": list(job.params.bounds),
+                "seed": job.params.seed,
+                "result_count": len(job.results),
+                "metadata": job.params.metadata,
+                "document_extent": list(self.document.extent) if self.has_document else None,
+            }
+
+            for index, image in enumerate(job.results):
+                raw_name = f"{name}_raw_{index}.png"
+                applied_name = f"{name}_applied_{index}.png"
+                image.save(out_dir / raw_name)
+                image.save(out_dir / f"last_raw_{index}.png")
+                applied = self._apply_layout_squirrel_inpaint_alpha(image, job.params)
+                applied.save(out_dir / applied_name)
+                applied.save(out_dir / f"last_applied_{index}.png")
+                metadata.setdefault("results", []).append(
+                    {
+                        "index": index,
+                        "extent": list(image.extent),
+                        "raw": raw_name,
+                        "applied": applied_name,
+                        "raw_sha256": _image_sha256(image),
+                        "applied_sha256": _image_sha256(applied),
+                    }
+                )
+
+            metadata_text = json.dumps(metadata, indent=2)
+            (out_dir / f"{name}_metadata.json").write_text(metadata_text, encoding="utf-8")
+            (out_dir / "last_metadata.json").write_text(metadata_text, encoding="utf-8")
+        except Exception as e:
+            log.warning(f"Could not save Layout Squirrel result debug images: {e}")
+
     def apply_generated_result(self, job_id: str, index: int):
         job = self.jobs.find(job_id)
         assert job is not None, "Cannot apply result, invalid job id"
+        layout_squirrel_inpaint = job.params.metadata.get("layout_squirrel_inpaint_regions")
 
         if job.kind is JobKind.animation and len(job.results) > 1:
             self.apply_animation(job)
@@ -947,15 +1082,25 @@ class DocumentModel(QObject, ObservableProperties):
             for i, image in enumerate(job.results):
                 self.apply_result(image, job.params, prefix=f"[Layer {i + 1}] ")
         else:
+            apply_behavior = (
+                ApplyBehavior.layer
+                if layout_squirrel_inpaint
+                else settings.apply_behavior
+            )
             self.apply_result(
                 job.results[index],
                 job.params,
-                settings.apply_behavior,
+                apply_behavior,
                 settings.apply_region_behavior,
                 "[Generated] ",
             )
         if self._layer:
-            self._layer.remove()
+            if layout_squirrel_inpaint:
+                if self._layer.name.startswith("[Preview] "):
+                    self._layer.name = "[Generated] " + self._layer.name[len("[Preview] ") :]
+                self._layer.is_locked = False
+            else:
+                self._layer.remove()
             self._layer = None
         self.jobs.selection = []
         self.jobs.notify_used(job_id, index)
@@ -1082,6 +1227,25 @@ class DocumentModel(QObject, ObservableProperties):
         ):
             return self.edit_style
         return self.style
+
+    def _ensure_supported_active_style(self, client: Client):
+        style = self.active_style
+        if is_style_supported(style, client):
+            return style
+
+        supported = filter_supported_styles(Styles.list().filtered(), client)
+        if len(supported) == 0:
+            supported = filter_supported_styles(Styles.list(), client)
+        if len(supported) == 0:
+            return style
+
+        fallback = next((s for s in supported if not Styles.list().is_builtin(s)), supported[0])
+        log.warning(
+            f"Style {style.name} does not match an available checkpoint; using {fallback.name} instead."
+        )
+        if style is self.style:
+            self.style = fallback
+        return fallback
 
     def _track_style_usage(self, style: Style):
         if count := settings.recent_styles_count:
@@ -1661,14 +1825,18 @@ def _write_layout_squirrel_debug(
     color_hint: Image | None,
     latent_hint: Image | None,
     mask: Mask | None,
+    image: Image | None,
     region_layer: Layer | None,
     ignored_layout_region_layer: bool,
+    layout_inpaint_regions: bool,
+    inpaint: InpaintParams | None,
     bounds: Bounds,
     conditioning: ConditioningInput,
     workflow_input: WorkflowInput,
 ):
     try:
         sampling = workflow_input.sampling
+        images_input = workflow_input.images
         data = {
             "workflow_kind_before_prepare": workflow_kind.name,
             "workflow_kind_after_prepare": workflow_input.kind.name,
@@ -1676,17 +1844,37 @@ def _write_layout_squirrel_debug(
             "final_strength": final_strength,
             "min_region_coverage": min_region_coverage,
             "color_hint_mode": settings.llm_layout_color_hint_mode,
+            "layout_inpaint_regions_enabled": settings.llm_layout_inpaint_regions,
+            "layout_inpaint_regions_used": layout_inpaint_regions,
             "color_hint_seed": sampling.seed if sampling is not None else None,
             "color_hint_present": color_hint is not None,
             "color_hint_extent": list(color_hint.extent) if color_hint is not None else None,
             "latent_hint_present": latent_hint is not None,
+            "latent_hint_used": (
+                images_input is not None
+                and getattr(images_input, "latent_hint_image", None) is not None
+            ),
             "latent_hint_extent": list(latent_hint.extent) if latent_hint is not None else None,
+            "image_input_present": image is not None,
+            "image_input_extent": list(image.extent) if image is not None else None,
             "mask_present": mask is not None,
             "mask_bounds": list(mask.bounds) if mask is not None else None,
             "bounds": list(bounds),
             "region_layer_name": region_layer.name if region_layer is not None else None,
             "region_layer_is_root": region_layer.is_root if region_layer is not None else None,
             "ignored_layout_region_layer": ignored_layout_region_layer,
+            "inpaint": {
+                "mode": inpaint.mode.name,
+                "fill": inpaint.fill.name,
+                "grow": inpaint.grow,
+                "feather": inpaint.feather,
+                "blend": inpaint.blend,
+                "use_inpaint_model": inpaint.use_inpaint_model,
+                "use_condition_mask": inpaint.use_condition_mask,
+                "use_reference": inpaint.use_reference,
+            }
+            if inpaint is not None
+            else None,
             "region_prompt_count": len(conditioning.regions),
             "region_prompts": [
                 {
@@ -1700,13 +1888,13 @@ def _write_layout_squirrel_debug(
             ],
             "color_hint_sha256": _image_sha256(color_hint) if color_hint is not None else None,
             "latent_hint_sha256": _image_sha256(latent_hint) if latent_hint is not None else None,
+            "image_input_sha256": _image_sha256(image) if image is not None else None,
             "sampling_steps": sampling.total_steps if sampling is not None else None,
             "sampling_start_step": sampling.start_step if sampling is not None else None,
             "sampling_denoise_strength": sampling.denoise_strength if sampling is not None else None,
-            "image_input_present": workflow_input.images.initial_image is not None
-            if workflow_input.images is not None
-            else False,
         }
+        if image is not None:
+            image.save(util.user_data_dir / "layout_squirrel_input_image.png")
         path = util.user_data_dir / "layout_squirrel_debug.json"
         path.write_text(json.dumps(data, indent=2), encoding="utf-8")
     except Exception as e:
@@ -1714,6 +1902,8 @@ def _write_layout_squirrel_debug(
 
 
 def _write_layout_squirrel_generation_attempt(stage: str, **extra):
+    if os.environ.get("LAYOUT_SQUIRREL_DEBUG") != "1":
+        return
     try:
         model = extra.pop("model", None)
         data = {

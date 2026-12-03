@@ -268,13 +268,20 @@ class Settings(QObject):
     _llm_layout_color_hint_mode = Setting(
         "Layout Squirrel Color Hint Mode",
         "latent",
-        "Color hint strategy: pixel uses img2img color dots, latent injects color directions into the initial latent.",
+        "Color hint strategy: pixel uses img2img color dots, latent injects color directions into the initial latent, guidance nudges color during denoising.",
+    )
+
+    llm_layout_inpaint_regions: bool
+    _llm_layout_inpaint_regions = Setting(
+        "Layout Squirrel Inpaint Regions",
+        False,
+        "Use the union of Layout Squirrel regions as the inpaint mask when generating.",
     )
 
     llm_layout_base_prompt: str
     _llm_layout_base_prompt = Setting(
         "Layout Squirrel Base Prompt",
-        "duo, white background",
+        "scenic background",
         "Default prompt common to all regions when starting from a blank prompt.",
     )
 

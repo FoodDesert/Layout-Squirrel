@@ -638,6 +638,22 @@ class ComfyWorkflow:
             strength=strength,
         )
 
+    def layout_squirrel_color_guidance(
+        self,
+        model: Output,
+        image: Output,
+        mask: Output,
+        strength: float,
+    ):
+        return self.add(
+            "ETN_LayoutSquirrelColorGuidance",
+            1,
+            model=model,
+            image=image,
+            mask=mask,
+            strength=strength,
+        )
+
     def layout_squirrel_color_noise(
         self,
         seed: int,
