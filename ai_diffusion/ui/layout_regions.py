@@ -259,7 +259,7 @@ class LayoutRegionWidget(QFrame):
         if connection.state is not ConnectionState.connected:
             raise LayoutError("Connect to a local ComfyUI server before generating a layout.")
 
-        if "OpenAIChatNode" not in connection.client.node_inputs:
+        if "OpenAIChatNode" not in connection.client.models.node_inputs:
             raise LayoutError("The connected ComfyUI server does not expose OpenAIChatNode.")
 
         workflow = _openai_layout_workflow(prompt, self.model_select.currentText())

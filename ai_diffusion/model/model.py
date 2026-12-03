@@ -410,7 +410,7 @@ class DocumentModel(QObject, ObservableProperties):
                 "ETN_LayoutSquirrelColorGuidance" if mode == "guidance"
                 else "ETN_LayoutSquirrelLatentColorHint"
             )
-            if required_node not in client.node_inputs:
+            if required_node not in client.models.node_inputs:
                 raise ValueError(
                     f"ComfyUI is missing {required_node}. Install the tooling nodes bundled "
                     "with Layout Squirrel, then restart ComfyUI."
@@ -913,7 +913,8 @@ class DocumentModel(QObject, ObservableProperties):
                 name = f"{prefix}{trim_text(params.name, 200)} ({params.seed})"
                 pos = self.layers.active if behavior is ApplyBehavior.layer_active else None
                 layer = self.layers.create(name, image, bounds, above=pos)
-                layer.move_to_top()
+                if params.metadata.get("layout_squirrel_inpaint_regions"):
+                    layer.move_to_top()
         else:  # apply to regions
             with RestoreActiveLayer(self.layers) as restore:
                 active_id = Region.link_target(self.layers.active).id_string
